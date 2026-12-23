@@ -18,6 +18,8 @@ EXT_BY_MIME = {
     "image/heif": "heif",
     "image/gif": "gif",
     "image/tiff": "tiff",
+    "image/avif": "avif",
+    "image/bmp": "bmp",
 }
 
 
@@ -48,19 +50,30 @@ def make_thumbnail(original_path: Path) -> Path:
     return thumb_path
 
 
-def sniff_mime(data: bytes, fallback: str = "application/octet-stream") -> str:
+def sniff_mime(data: bytes) -> str:
+    """The raster type the bytes themselves are, or ``application/octet-stream``.
+
+    The browser's content type is never consulted: an SVG (or anything else
+    Pillow cannot open as a raster) labelled ``image/*`` is not an image here,
+    and a real photo with an empty or wrong label is still recognised.
+    """
     import io
 
     try:
         with PILImage.open(io.BytesIO(data)) as im:
             fmt = (im.format or "").lower()
     except Exception:
-        return fallback
+        return "application/octet-stream"
     return {
         "jpeg": "image/jpeg",
+        # Phone JPEGs with multiple frames open as MPO, not JPEG.
+        "mpo": "image/jpeg",
         "png": "image/png",
         "webp": "image/webp",
         "heif": "image/heic",
+        "heic": "image/heic",
         "gif": "image/gif",
         "tiff": "image/tiff",
-    }.get(fmt, fallback)
+        "avif": "image/avif",
+        "bmp": "image/bmp",
+    }.get(fmt, "application/octet-stream")
