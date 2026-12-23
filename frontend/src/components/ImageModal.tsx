@@ -277,6 +277,11 @@ export function ImageModal({ image: initial, onClose }: { image: ImageRecord; on
               <Trash2 className="size-4" /> Delete
             </button>
           </div>
+          {remove.isError && (
+            <p role="alert" className="text-xs text-danger">
+              {remove.error.message}
+            </p>
+          )}
         </div>
       </div>
       {marking && (
