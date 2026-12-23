@@ -146,6 +146,8 @@ recommend a next stop.
   was spent, falling back to today's if that day cannot be fetched. Converted expenses wait for you
   to confirm the rate; accepting the suggested one keeps it an "api" rate, typing one makes it
   "manual".
+- Moving a foreign expense to another day, on the expense or on its receipt photo, looks up that
+  day's rate again. A rate you typed or accepted is kept.
 - Changing the base currency in Settings re-converts every existing expense and sends foreign spend
   back for review.
 - `DAILY_ANALYSIS_CAP` counts calls to the vision model (one row per call, so re-analysing a photo
