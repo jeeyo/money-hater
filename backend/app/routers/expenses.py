@@ -25,6 +25,9 @@ from app.services.expenses import (
     apply_conversion,
     attach_to_visit,
     create_expense,
+    day_changed,
+    rate_is_settled,
+    reprice_for_new_day,
     rescale_for_currency,
     resolve_where,
 )
@@ -342,6 +345,9 @@ async def update_expense(
     # `null` means "clear this" only when the key was actually sent; an absent
     # key leaves the field alone.
     sent = body.model_fields_set
+    # Read before anything below rewrites them
+    settled = rate_is_settled(expense)
+    previous_spent_at, previous_source = expense.spent_at, expense.fx_rate_source
     if body.description is not None or "description" in sent:
         expense.description = body.description or None
     if "place_id" in sent:
@@ -372,15 +378,29 @@ async def update_expense(
     # A new currency invalidates the stored rate, so look a fresh one up unless
     # the user supplied theirs.
     if currency_changed or body.total is not None or body.fx_rate is not None:
+        source = None
         if body.fx_rate is not None:
             rate, manual = body.fx_rate, True
         elif currency_changed:
             rate, manual = None, False
+        elif settled:
+            # A new amount (the edit sheet sends one on every save) does not
+            # un-confirm the rate, nor turn an accepted one into a typed one
+            rate, manual, source = expense.fx_rate, True, previous_source
+        elif day_changed(previous_spent_at, expense.spent_at):
+            rate, manual = None, False
         else:
-            rate, manual = expense.fx_rate, expense.fx_rate_source == "manual"
+            rate, manual = expense.fx_rate, False
         await apply_conversion(
-            db, expense, user.preferred_currency, rate=rate, rate_is_manual=manual
+            db,
+            expense,
+            user.preferred_currency,
+            rate=rate,
+            rate_is_manual=manual,
+            rate_source=source,
         )
+    else:
+        await reprice_for_new_day(db, expense, user.preferred_currency, previous_spent_at)
     await db.commit()
     if "place_id" in sent:
         # The session keeps objects unexpired on commit, so a changed link
