@@ -8,6 +8,7 @@ import {
   toMajor,
   toWallClockInput,
 } from '../lib/format';
+import { fxRateToSend } from '../lib/expenseRate';
 import type { Expense, ImageRecord } from '../types';
 import { CurrencyRateField } from './CurrencyRateField';
 import { PlaceAutocomplete } from './PlaceAutocomplete';
@@ -65,11 +66,12 @@ export function ExpenseSheet({
     return localDateTimeValue(new Date());
   });
   const [rate, setRate] = useState<number | null>(expense?.fx_rate ?? null);
-  const [rateEdited, setRateEdited] = useState(false);
+  // The currency a typed rate belongs to. Switching currency clears it, so
+  // a rate meant for another currency can never be sent for this one.
+  const [editedForCurrency, setEditedForCurrency] = useState<string | null>(null);
 
   const numericAmount = Number(amount) || 0;
   const currencyChanged = editing && currency !== expense.currency;
-  const isForeign = currency !== baseCurrency;
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -87,10 +89,12 @@ export function ExpenseSheet({
     if (image) {
       body.image_id = image.id;
     }
-    // Send a rate only when the user vouched for it; otherwise the server
-    // looks one up and queues the expense for confirmation.
-    if (isForeign && (rateEdited || (editing && !currencyChanged && rate != null))) {
-      body.fx_rate = rate;
+    // Send a rate only when the user typed one for this currency;
+    // otherwise the server looks one up for the day spent, keeps a
+    // settled rate, or reprices an unconfirmed one after a date change.
+    const fxRate = fxRateToSend({ currency, baseCurrency, rate, editedForCurrency });
+    if (fxRate !== undefined) {
+      body.fx_rate = fxRate;
     }
     if (expense) {
       updateExpense.mutate({ id: expense.id, ...body }, { onSuccess: onClose });
@@ -145,7 +149,7 @@ export function ExpenseSheet({
               onChange={(e) => {
                 setCurrency(e.target.value);
                 setRate(null);
-                setRateEdited(false);
+                setEditedForCurrency(null);
               }}
               className={inputClass}
             >
@@ -158,17 +162,22 @@ export function ExpenseSheet({
           </label>
         </div>
 
+        {/* Keyed by currency so switching currency remounts the field and
+            drops its own "user edited" flag with the old currency's rate. */}
         <CurrencyRateField
+          key={currency}
           amount={numericAmount}
           currency={currency}
           baseCurrency={baseCurrency}
           rate={rate}
-          // Keep a rate already confirmed on this expense; only auto-adopt
-          // today's rate for a new expense or a changed currency.
+          // Keep the rate already on this expense when editing it as-is;
+          // only auto-adopt today's rate for a new expense or a changed
+          // currency. An adopted rate is display only — fxRateToSend
+          // decides whether anything is sent on save.
           autoAdopt={!editing || currencyChanged}
           onRateChange={(value, edited) => {
             setRate(value);
-            if (edited) setRateEdited(true);
+            if (edited) setEditedForCurrency(currency);
           }}
         />
 
