@@ -1,10 +1,15 @@
 import hashlib
+import logging
 from pathlib import Path
+from uuid import uuid4
 
 from PIL import Image as PILImage
+from PIL import ImageOps
 from pillow_heif import register_heif_opener
 
 from app.config import settings
+
+log = logging.getLogger(__name__)
 
 register_heif_opener()
 
@@ -41,12 +46,34 @@ def save_original(user_id: int, sha256: str, ext: str, data: bytes) -> Path:
     return path
 
 
-def make_thumbnail(original_path: Path) -> Path:
-    thumb_path = original_path.with_name(f"{original_path.stem}_thumb.jpg")
-    with PILImage.open(original_path) as im:
-        im = im.convert("RGB")
-        im.thumbnail((THUMB_MAX, THUMB_MAX))
-        im.save(thumb_path, "JPEG", quality=82)
+def _upright(im: PILImage.Image) -> PILImage.Image:
+    """Apply the EXIF orientation, which a re-saved JPEG would otherwise lose.
+
+    pillow-heif already rotates HEIC on open and resets the tag, so this is a
+    no-op there. Metadata too mangled to rewrite costs the rotation, not the
+    thumbnail.
+    """
+    try:
+        return ImageOps.exif_transpose(im)
+    except Exception:
+        log.warning("could not apply EXIF orientation", exc_info=True)
+        return im
+
+
+def make_thumbnail(original_path: Path, thumb_path: Path | None = None) -> Path:
+    """Write the thumbnail of `original_path`, replacing any there only on success."""
+    if thumb_path is None:
+        thumb_path = original_path.with_name(f"{original_path.stem}_thumb.jpg")
+    # Same directory as the target, so the final rename is atomic.
+    tmp_path = thumb_path.with_name(f".{thumb_path.name}.{uuid4().hex}.tmp")
+    try:
+        with PILImage.open(original_path) as im:
+            im = _upright(im).convert("RGB")
+            im.thumbnail((THUMB_MAX, THUMB_MAX))
+            im.save(tmp_path, "JPEG", quality=82)
+        tmp_path.replace(thumb_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return thumb_path
 
 
