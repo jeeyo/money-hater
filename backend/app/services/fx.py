@@ -4,6 +4,9 @@ Rates come from Frankfurter (ECB reference rates, no API key). A rate is
 always expressed as "units of `to_currency` per 1 unit of `from_currency`".
 If the rate can't be fetched the expense simply carries no converted amount
 and stays in the confirmation queue for the user to fill in by hand.
+
+Past days' rates share the cache table with "latest" ones. Only rows marked
+``is_latest`` may answer for today's rate.
 """
 
 import logging
@@ -23,11 +26,13 @@ log = logging.getLogger(__name__)
 async def _latest_cached(
     db: AsyncSession, from_currency: str, to_currency: str
 ) -> ExchangeRate | None:
+    """The newest rate that a "latest" lookup returned, ignoring historical ones."""
     return await db.scalar(
         sa.select(ExchangeRate)
         .where(
             ExchangeRate.from_currency == from_currency,
             ExchangeRate.to_currency == to_currency,
+            ExchangeRate.is_latest.is_(True),
         )
         .order_by(ExchangeRate.as_of_date.desc())
         .limit(1)
@@ -86,7 +91,9 @@ async def _rate_on(
     """The rate that applied on a past day.
 
     It never changes once published, so it is cached under the day asked for
-    (not the day the ECB happened to publish it) and fetched at most once.
+    (not the day the ECB happened to publish it) and fetched at most once. A new
+    row is left unmarked so it can never be taken for today's rate; an existing
+    one is only read, so it keeps its mark.
     """
     cached = await _cached_for_date(db, from_currency, to_currency, on)
     if cached is not None:
@@ -116,7 +123,9 @@ async def get_rate(
     A past ``on`` gets that day's rate rather than today's, so a receipt from
     last month is not converted at whatever the market did since. If that day's
     rate cannot be had, today's stands in — the expense is flagged for review
-    either way. Returns None if nothing is available.
+    either way. Today's rate only ever comes from a "latest" lookup, so during an
+    outage a stale one is reused but a historical one is not. Returns None if
+    nothing is available.
     """
     from_currency, to_currency = from_currency.upper(), to_currency.upper()
     if from_currency == to_currency:
@@ -157,10 +166,12 @@ async def get_rate(
                 rate=rate,
                 as_of_date=as_of,
                 fetched_at=now,
+                is_latest=True,
             )
         )
     else:
         existing.rate = rate
         existing.fetched_at = now
+        existing.is_latest = True
     await db.flush()
     return rate
