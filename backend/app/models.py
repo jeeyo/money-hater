@@ -330,7 +330,10 @@ class Expense(Base):
 
 
 class ExchangeRate(Base):
-    """Daily FX cache: `rate` = units of to_currency per 1 from_currency."""
+    """Daily FX cache: `rate` = units of to_currency per 1 from_currency.
+
+    Holds both past days' rates and "latest" ones, told apart by `is_latest`.
+    """
 
     __tablename__ = "exchange_rates"
     __table_args__ = (
@@ -345,6 +348,8 @@ class ExchangeRate(Base):
     rate: Mapped[Decimal] = mapped_column(sa.Numeric(20, 10))
     as_of_date: Mapped[date] = mapped_column(sa.Date)
     fetched_at: Mapped[datetime] = mapped_column(UTCDateTime, server_default=sa.func.now())
+    # Came from a "latest" lookup, so it may stand in for today's rate
+    is_latest: Mapped[bool] = mapped_column(sa.Boolean, default=False, server_default=sa.false())
 
 
 class ExpenseItem(Base):
