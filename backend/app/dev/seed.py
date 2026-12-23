@@ -409,7 +409,8 @@ async def build(db) -> User:
     ):
         db.add(
             ExchangeRate(
-                from_currency="JPY", to_currency="THB", rate=JPY_THB, as_of_date=today
+                from_currency="JPY", to_currency="THB", rate=JPY_THB, as_of_date=today,
+                is_latest=True,
             )
         )
     await db.flush()
