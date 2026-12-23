@@ -73,6 +73,23 @@ tag in `kustomization.yaml`.
 - Suggestions run on the **worker**, on its own `recommend` queue, so a slow
   model call never holds an HTTP request open through the ingress.
 
+## Rebuilding thumbnails
+
+Thumbnails made before photo orientation was applied can be sideways. Once the
+new image is rolled out, regenerate them all from the originals:
+
+```bash
+kubectl -n money-hater exec deploy/money-hater -c worker -- \
+  python -m app.worker.rebuild_thumbs
+```
+
+It is safe to run again. A missing or unreadable original is logged and skipped,
+keeping its old thumbnail, and the command ends with rebuilt/skipped counts. It
+does not re-run photo analysis or change expenses.
+
+Browsers may keep showing the old thumbnail for up to a day
+(`Cache-Control: max-age=86400`).
+
 ## Scaling up later
 
 Single-pod is plenty for personal use. To scale horizontally:
