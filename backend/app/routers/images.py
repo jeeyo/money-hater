@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -8,7 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.config import settings
 from app.deps import CurrentUser, DbSession
-from app.models import Image, Place
+from app.models import Image, Place, Trip
 from app.schemas import ImageAssignRequest, ImageOut, ImageUpdate
 from app.serialize import image_out
 from app.services import storage
@@ -17,6 +18,8 @@ from app.services.exif import ExifData, extract_exif
 from app.services.expenses import sync_place_from_image, sync_time_from_image
 from app.services.localtime import MAX_OFFSET_MINUTES, local_now
 from app.services.places import search_place_by_text
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/images", tags=["images"])
 
@@ -84,7 +87,9 @@ async def upload_images(
                 status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 f"{upload.filename or 'file'} exceeds the {settings.max_upload_bytes} byte limit",
             )
-        mime = storage.sniff_mime(data, fallback=upload.content_type or "")
+        # The bytes decide, never the browser's label: an SVG labelled
+        # ``image/*`` must not be stored as if it were a photo.
+        mime = storage.sniff_mime(data)
         if not mime.startswith("image/"):
             raise HTTPException(
                 status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -305,18 +310,53 @@ async def assign_image(
 @router.delete("/{image_id}", status_code=204)
 async def delete_image(image_id: int, user: CurrentUser, db: DbSession):
     image = await _get_owned_image(db, user.id, image_id)
-    for path_str in (image.original_path, image.thumb_path):
-        if path_str:
-            Path(path_str).unlink(missing_ok=True)
+    # Deleting the image cascades to its expense, and a trip is defined by
+    # its bounding expenses. Say so before touching anything — unlinking the
+    # files first used to lose the photo when the constraint then refused
+    # the delete.
+    if image.expense is not None:
+        bounding = await db.scalar(
+            sa.select(Trip).where(
+                Trip.user_id == user.id,
+                sa.or_(
+                    Trip.start_expense_id == image.expense.id,
+                    Trip.end_expense_id == image.expense.id,
+                ),
+            )
+        )
+        if bounding is not None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"This photo’s expense marks the start or end of “{bounding.title}” "
+                "— change that trip's bounds first",
+            )
+    paths = [path_str for path_str in (image.original_path, image.thumb_path) if path_str]
     await db.delete(image)
     await db.commit()
+    # Only now, once the rows are gone, drop the files. A failed unlink must
+    # not resurrect the request as an error: the row is already deleted.
+    for path_str in paths:
+        try:
+            Path(path_str).unlink(missing_ok=True)
+        except OSError:
+            log.exception(
+                "failed to unlink %s after deleting image %s", path_str, image_id
+            )
     await recluster_user(db, user)
 
 
 def _serve_file(path_str: str | None, mime: str) -> FileResponse:
     if not path_str or not Path(path_str).is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "File missing on disk")
-    headers = {"Cache-Control": "private, max-age=86400"}
+    # Rows stored before uploads were sniffed from the bytes can still carry
+    # a non-raster mime (SVG). ``nosniff`` alone does not neutralise those,
+    # so serve anything outside the known raster list as opaque bytes.
+    if mime not in storage.EXT_BY_MIME:
+        mime = "application/octet-stream"
+    headers = {
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+    }
     return FileResponse(path_str, media_type=mime, headers=headers)
 
 
