@@ -15,6 +15,7 @@ from decimal import Decimal
 
 import httpx
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -49,6 +50,34 @@ async def _cached_for_date(
             ExchangeRate.as_of_date == as_of,
         )
     )
+
+
+async def _ensure_cached(
+    db: AsyncSession, from_currency: str, to_currency: str, as_of: date, rate: Decimal
+) -> ExchangeRate:
+    """The cache row for a day, created with ``rate`` if there is none yet.
+
+    Another request may have stored the same day while ours was being fetched.
+    The insert then does nothing rather than fail, since a failure would take
+    the caller's transaction, and the expense being saved in it, down too. A new
+    row is not marked ``is_latest``; an existing one is returned as it is.
+    """
+    # Both databases take the same clause, but SQLAlchemy has it per dialect
+    dialect = sqlite if db.get_bind().dialect.name == "sqlite" else postgresql
+    await db.execute(
+        dialect.insert(ExchangeRate)
+        .values(
+            from_currency=from_currency,
+            to_currency=to_currency,
+            rate=rate,
+            as_of_date=as_of,
+            fetched_at=datetime.now(UTC),
+        )
+        .on_conflict_do_nothing(index_elements=["from_currency", "to_currency", "as_of_date"])
+    )
+    row = await _cached_for_date(db, from_currency, to_currency, as_of)
+    assert row is not None  # ours, or the one that made the insert do nothing
+    return row
 
 
 def _rate_url(on: date | None) -> str:
@@ -102,17 +131,8 @@ async def _rate_on(
     if fetched is None:
         return None
     rate, _published = fetched
-    db.add(
-        ExchangeRate(
-            from_currency=from_currency,
-            to_currency=to_currency,
-            rate=rate,
-            as_of_date=on,
-            fetched_at=datetime.now(UTC),
-        )
-    )
-    await db.flush()
-    return rate
+    row = await _ensure_cached(db, from_currency, to_currency, on, rate)
+    return Decimal(str(row.rate))
 
 
 async def get_rate(
@@ -157,21 +177,9 @@ async def get_rate(
         return Decimal(str(latest.rate)) if latest is not None else None
 
     rate, as_of = fetched
-    existing = await _cached_for_date(db, from_currency, to_currency, as_of)
-    if existing is None:
-        db.add(
-            ExchangeRate(
-                from_currency=from_currency,
-                to_currency=to_currency,
-                rate=rate,
-                as_of_date=as_of,
-                fetched_at=now,
-                is_latest=True,
-            )
-        )
-    else:
-        existing.rate = rate
-        existing.fetched_at = now
-        existing.is_latest = True
+    row = await _ensure_cached(db, from_currency, to_currency, as_of, rate)
+    row.rate = rate
+    row.fetched_at = now
+    row.is_latest = True
     await db.flush()
     return rate
