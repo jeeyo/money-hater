@@ -75,10 +75,22 @@ async def reprice_for_new_day(
 
     Only for a rate nobody has stood behind: a typed or confirmed one is what
     the user says they paid, whichever day it is now filed under.
+
+    If no rate can be had, the previous day's is kept: it is for the same pair
+    of currencies, so it beats no conversion at all, and the expense stays in
+    review. The base total still follows the expense's current amount.
+
+    Not for a changed currency, whose old rate belongs to different money.
     """
     if rate_is_settled(expense) or not day_changed(previous, expense.spent_at):
         return
+    old_rate, old_source = expense.fx_rate, expense.fx_rate_source
+    same_base = expense.base_currency == base_currency
     await apply_conversion(db, expense, base_currency)
+    if expense.fx_rate is None and old_rate is not None and same_base:
+        await apply_conversion(
+            db, expense, base_currency, rate=old_rate, rate_source=old_source
+        )
 
 
 def rescale_for_currency(expense: Expense, old_currency: str) -> None:
