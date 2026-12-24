@@ -184,6 +184,17 @@ function DateTimeRow({ image }: { image: ImageRecord }) {
   );
 }
 
+/** Scroll a new error into the sheet's visible part.
+ *
+ * With a tall photo on a short phone the sheet overflows, and its last line
+ * lands below the fold, so a refused delete looked like a dead button. Used as
+ * a ref because the alert unmounts while a retry is pending: every failure
+ * mounts a fresh one, and each is brought into view.
+ */
+function revealError(alert: HTMLParagraphElement | null) {
+  alert?.scrollIntoView({ block: 'nearest' });
+}
+
 export function ImageModal({ image: initial, onClose }: { image: ImageRecord; onClose: () => void }) {
   const { user } = useAuth();
   const reanalyze = useReanalyzeImage();
@@ -278,7 +289,7 @@ export function ImageModal({ image: initial, onClose }: { image: ImageRecord; on
             </button>
           </div>
           {remove.isError && (
-            <p role="alert" className="text-xs text-danger">
+            <p ref={revealError} role="alert" className="scroll-mb-4 text-xs text-danger">
               {remove.error.message}
             </p>
           )}
