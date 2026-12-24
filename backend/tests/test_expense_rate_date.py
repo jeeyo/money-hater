@@ -209,3 +209,91 @@ async def test_spend_in_the_base_currency_is_unaffected(
     assert _rate_fields(moved) == _rate_fields(expense)
     assert moved["fx_rate_source"] == "same"
     assert lookups == []
+
+
+@pytest.fixture
+def start_outage(lookups, monkeypatch):
+    """Make every later lookup fail. Nothing "latest" was cached beforehand."""
+
+    async def _fail(from_currency, to_currency, on=None):
+        lookups.append(on)
+        return None
+
+    def start():
+        lookups.clear()
+        monkeypatch.setattr(fx_mod, "_fetch_rate", _fail)
+
+    return start
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_a_failed_lookup_keeps_the_previous_rate(
+    route, client, db_sessionmaker, monkeypatch, lookups, start_outage
+):
+    expense, move = await _setup(route, client, db_sessionmaker, monkeypatch)
+    start_outage()
+
+    moved = await move(SECOND)
+
+    assert moved["spent_at"].startswith("2026-03-05")
+    assert lookups, "the new day's rate should have been asked for"
+    assert _rate_fields(moved) == _rate_fields(expense)
+    assert _rate_fields(moved) == {
+        "fx_rate": 0.2,
+        "fx_rate_source": "api",
+        "needs_review": True,
+        "base_total_minor": 20000,
+    }
+
+
+async def test_a_failed_lookup_applies_the_previous_rate_to_a_new_total(client, start_outage):
+    await register(client)
+    expense = await _add(client)
+    start_outage()
+
+    response = await client.patch(
+        f"/api/expenses/{expense['id']}", json={"spent_at": SECOND, "total": "3000"}
+    )
+
+    assert response.status_code == 200, response.text
+    assert _rate_fields(response.json()) == {
+        "fx_rate": 0.2,
+        "fx_rate_source": "api",
+        "needs_review": True,
+        "base_total_minor": 60000,
+    }
+
+
+UNCONVERTED = {
+    "fx_rate": None,
+    "fx_rate_source": None,
+    "needs_review": True,
+    "base_total_minor": None,
+}
+
+
+@pytest.mark.parametrize("extra", [{}, {"spent_at": SECOND}, {"spent_at": SECOND, "total": "50"}])
+async def test_a_failed_lookup_does_not_keep_the_rate_of_another_currency(
+    extra, client, start_outage
+):
+    await register(client)
+    expense = await _add(client)
+    start_outage()
+
+    response = await client.patch(
+        f"/api/expenses/{expense['id']}", json={"currency": "USD", **extra}
+    )
+
+    assert response.status_code == 200, response.text
+    assert _rate_fields(response.json()) == UNCONVERTED
+
+
+async def test_a_failed_lookup_does_not_keep_the_rate_to_another_base(client, start_outage):
+    await register(client)
+    await _add(client)
+    start_outage()
+
+    response = await client.patch("/api/auth/me", json={"preferred_currency": "USD"})
+
+    assert response.status_code == 200, response.text
+    assert _rate_fields(await _only_expense(client)) == UNCONVERTED
