@@ -1,5 +1,5 @@
 import math
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 import sqlalchemy as sa
@@ -25,6 +25,9 @@ from app.services.expenses import (
     apply_conversion,
     attach_to_visit,
     create_expense,
+    day_changed,
+    rate_is_settled,
+    reprice_for_new_day,
     rescale_for_currency,
     resolve_where,
 )
@@ -291,10 +294,16 @@ async def quote_rate(
     db: DbSession,
     from_currency: str = Query(min_length=3, max_length=3),
     amount: Decimal | None = Query(default=None, gt=0),
+    on: date | None = Query(
+        default=None, description="The day the money was spent; today when left out"
+    ),
 ):
-    """Today's rate into the user's base currency, for prefilling the UI."""
+    """The rate into the user's base currency, for prefilling the UI.
+
+    Pass ``on`` to preview what saving an expense for that day would use.
+    """
     to_currency = user.preferred_currency.upper()
-    rate = await fx.get_rate(db, from_currency, to_currency)
+    rate = await fx.get_rate(db, from_currency, to_currency, on=on)
     await db.commit()
     converted = None
     if rate is not None and amount is not None:
@@ -342,6 +351,9 @@ async def update_expense(
     # `null` means "clear this" only when the key was actually sent; an absent
     # key leaves the field alone.
     sent = body.model_fields_set
+    # Read before anything below rewrites them
+    settled = rate_is_settled(expense)
+    previous_spent_at, previous_source = expense.spent_at, expense.fx_rate_source
     if body.description is not None or "description" in sent:
         expense.description = body.description or None
     if "place_id" in sent:
@@ -371,15 +383,29 @@ async def update_expense(
     # Any change to amount, currency or rate re-derives the base-currency total.
     # A new currency invalidates the stored rate, so look a fresh one up unless
     # the user supplied theirs.
-    if currency_changed or body.total is not None or body.fx_rate is not None:
+    same_pair = not currency_changed and body.fx_rate is None
+    if same_pair and not settled and day_changed(previous_spent_at, expense.spent_at):
+        # Uses the amount set above, so a new total sent alongside is covered
+        await reprice_for_new_day(db, expense, user.preferred_currency, previous_spent_at)
+    elif currency_changed or body.total is not None or body.fx_rate is not None:
+        source = None
         if body.fx_rate is not None:
             rate, manual = body.fx_rate, True
         elif currency_changed:
             rate, manual = None, False
+        elif settled:
+            # A new amount (the edit sheet sends one on every save) does not
+            # un-confirm the rate, nor turn an accepted one into a typed one
+            rate, manual, source = expense.fx_rate, True, previous_source
         else:
-            rate, manual = expense.fx_rate, expense.fx_rate_source == "manual"
+            rate, manual = expense.fx_rate, False
         await apply_conversion(
-            db, expense, user.preferred_currency, rate=rate, rate_is_manual=manual
+            db,
+            expense,
+            user.preferred_currency,
+            rate=rate,
+            rate_is_manual=manual,
+            rate_source=source,
         )
     await db.commit()
     if "place_id" in sent:

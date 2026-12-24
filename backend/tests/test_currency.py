@@ -176,6 +176,29 @@ async def test_rate_quote_endpoint(client, fake_rate):
     assert quote["converted_minor"] == 28200
 
 
+async def test_rate_quote_for_a_past_day(client, monkeypatch):
+    async def _fetch(from_currency, to_currency, on=None):
+        if on is None:
+            return Decimal("0.40"), datetime.now(UTC).date()
+        return Decimal("0.20"), on
+
+    monkeypatch.setattr(fx_mod, "_fetch_rate", _fetch)
+    await register(client)
+
+    async def quote(**params):
+        response = await client.get(
+            "/api/expenses/rate", params={"from_currency": "JPY", "amount": "1000", **params}
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    past = await quote(on="2026-03-02")
+    today = await quote()
+
+    assert (past["rate"], past["converted_minor"]) == (0.2, 20000)
+    assert (today["rate"], today["converted_minor"]) == (0.4, 40000)
+
+
 async def test_summary_rolls_mixed_currencies_into_base(client, fake_rate):
     await register(client)
     await client.post("/api/expenses", json={"total": "345.50", "currency": "THB"})

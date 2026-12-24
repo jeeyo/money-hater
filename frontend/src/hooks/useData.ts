@@ -176,12 +176,21 @@ export function useExpensesGrouped(page: number, q?: string) {
   });
 }
 
-/** Today's rate into the base currency, used to prefill the confirmation UI. */
-export function useRateQuote(fromCurrency: string, baseCurrency: string) {
+/** The rate into the base currency for the day the money was spent (today when
+ *  `on` is left out), used to preview what saving an expense would use. */
+export function useRateQuote(
+  fromCurrency: string,
+  baseCurrency: string,
+  { on, enabled = true }: { on?: string; enabled?: boolean } = {},
+) {
   return useQuery({
-    queryKey: ['rate', fromCurrency],
-    queryFn: () => apiJson<RateQuote>(`/api/expenses/rate?from_currency=${fromCurrency}`),
-    enabled: Boolean(fromCurrency) && fromCurrency !== baseCurrency,
+    queryKey: ['rate', fromCurrency, baseCurrency, on ?? null],
+    queryFn: () => {
+      const params = new URLSearchParams({ from_currency: fromCurrency });
+      if (on) params.set('on', on);
+      return apiJson<RateQuote>(`/api/expenses/rate?${params}`);
+    },
+    enabled: enabled && Boolean(fromCurrency) && fromCurrency !== baseCurrency,
     staleTime: 60 * 60 * 1000,
   });
 }

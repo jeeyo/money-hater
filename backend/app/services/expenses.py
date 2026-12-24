@@ -52,6 +52,47 @@ async def apply_conversion(
     expense.needs_review = not rate_is_manual
 
 
+def rate_is_settled(expense: Expense) -> bool:
+    """Whether the rate is the user's answer: typed, or accepted as suggested.
+
+    Accepting a suggestion keeps the source "api" and only clears the review
+    flag, so the source alone cannot tell.
+    """
+    return expense.fx_rate_source == "manual" or not expense.needs_review
+
+
+def day_changed(before: datetime | None, after: datetime | None) -> bool:
+    """Whether a new time also moves the money to another calendar day."""
+    if before is None or after is None:
+        return before is not after
+    return _as_utc(before).date() != _as_utc(after).date()
+
+
+async def reprice_for_new_day(
+    db: AsyncSession, expense: Expense, base_currency: str, previous: datetime | None
+) -> None:
+    """Look up the new day's rate after an expense's date has moved.
+
+    Only for a rate nobody has stood behind: a typed or confirmed one is what
+    the user says they paid, whichever day it is now filed under.
+
+    If no rate can be had, the previous day's is kept: it is for the same pair
+    of currencies, so it beats no conversion at all, and the expense stays in
+    review. The base total still follows the expense's current amount.
+
+    Not for a changed currency, whose old rate belongs to different money.
+    """
+    if rate_is_settled(expense) or not day_changed(previous, expense.spent_at):
+        return
+    old_rate, old_source = expense.fx_rate, expense.fx_rate_source
+    same_base = expense.base_currency == base_currency
+    await apply_conversion(db, expense, base_currency)
+    if expense.fx_rate is None and old_rate is not None and same_base:
+        await apply_conversion(
+            db, expense, base_currency, rate=old_rate, rate_source=old_source
+        )
+
+
 def rescale_for_currency(expense: Expense, old_currency: str) -> None:
     """Keep the same amount when the expense's currency label changes.
 
@@ -166,21 +207,27 @@ async def sync_place_from_image(
     return expense
 
 
+def _as_utc(moment: datetime) -> datetime:
+    """Read a naive stored value as UTC, and an aware one on the UTC clock.
+
+    The columns are `timestamptz`: sqlite has no zone to give back and hands
+    over a naive value where Postgres hands over an aware one.
+    """
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
 def _same_instant(a: datetime | None, b: datetime | None) -> bool:
     """Compare two stored moments without tripping over a missing offset.
 
-    The columns are `timestamptz`, but sqlite has no zone to give back and
-    hands over a naive value where Postgres hands over an aware one. Plain
-    `==` between the two is silently False, which would read as "the user
-    changed this" and stop a sync that should have run.
+    Plain `==` between a naive and an aware value (see `_as_utc`) is silently
+    False, which would read as "the user changed this" and stop a sync that
+    should have run.
     """
     if a is None or b is None:
         return a is None and b is None
-    if a.tzinfo is None:
-        a = a.replace(tzinfo=UTC)
-    if b.tzinfo is None:
-        b = b.replace(tzinfo=UTC)
-    return a == b
+    return _as_utc(a) == _as_utc(b)
 
 
 async def sync_time_from_image(db: AsyncSession, image: Image) -> Expense | None:
@@ -199,6 +246,9 @@ async def sync_time_from_image(db: AsyncSession, image: Image) -> Expense | None
     misread once is not grounds to keep overwriting a date someone has since
     typed in by hand.
 
+    A foreign amount moved to another day is repriced for that day, unless its
+    rate is settled (see `reprice_for_new_day`).
+
     The caller reclusters afterwards, which is what re-files a receipt-backed
     expense under the stop its photo now belongs to.
     """
@@ -209,7 +259,10 @@ async def sync_time_from_image(db: AsyncSession, image: Image) -> Expense | None
         return None
     if _same_instant(expense.spent_at, image.taken_at):
         return None
+    previous = expense.spent_at
     expense.spent_at = image.taken_at
+    user = await db.get(User, image.user_id)
+    await reprice_for_new_day(db, expense, user.preferred_currency, previous)
     return expense
 
 

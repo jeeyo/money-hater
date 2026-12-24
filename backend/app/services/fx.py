@@ -4,6 +4,9 @@ Rates come from Frankfurter (ECB reference rates, no API key). A rate is
 always expressed as "units of `to_currency` per 1 unit of `from_currency`".
 If the rate can't be fetched the expense simply carries no converted amount
 and stays in the confirmation queue for the user to fill in by hand.
+
+Past days' rates share the cache table with "latest" ones. Only rows marked
+``is_latest`` may answer for today's rate.
 """
 
 import logging
@@ -12,6 +15,7 @@ from decimal import Decimal
 
 import httpx
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -23,11 +27,13 @@ log = logging.getLogger(__name__)
 async def _latest_cached(
     db: AsyncSession, from_currency: str, to_currency: str
 ) -> ExchangeRate | None:
+    """The newest rate that a "latest" lookup returned, ignoring historical ones."""
     return await db.scalar(
         sa.select(ExchangeRate)
         .where(
             ExchangeRate.from_currency == from_currency,
             ExchangeRate.to_currency == to_currency,
+            ExchangeRate.is_latest.is_(True),
         )
         .order_by(ExchangeRate.as_of_date.desc())
         .limit(1)
@@ -44,6 +50,34 @@ async def _cached_for_date(
             ExchangeRate.as_of_date == as_of,
         )
     )
+
+
+async def _ensure_cached(
+    db: AsyncSession, from_currency: str, to_currency: str, as_of: date, rate: Decimal
+) -> ExchangeRate:
+    """The cache row for a day, created with ``rate`` if there is none yet.
+
+    Another request may have stored the same day while ours was being fetched.
+    The insert then does nothing rather than fail, since a failure would take
+    the caller's transaction, and the expense being saved in it, down too. A new
+    row is not marked ``is_latest``; an existing one is returned as it is.
+    """
+    # Both databases take the same clause, but SQLAlchemy has it per dialect
+    dialect = sqlite if db.get_bind().dialect.name == "sqlite" else postgresql
+    await db.execute(
+        dialect.insert(ExchangeRate)
+        .values(
+            from_currency=from_currency,
+            to_currency=to_currency,
+            rate=rate,
+            as_of_date=as_of,
+            fetched_at=datetime.now(UTC),
+        )
+        .on_conflict_do_nothing(index_elements=["from_currency", "to_currency", "as_of_date"])
+    )
+    row = await _cached_for_date(db, from_currency, to_currency, as_of)
+    assert row is not None  # ours, or the one that made the insert do nothing
+    return row
 
 
 def _rate_url(on: date | None) -> str:
@@ -86,7 +120,9 @@ async def _rate_on(
     """The rate that applied on a past day.
 
     It never changes once published, so it is cached under the day asked for
-    (not the day the ECB happened to publish it) and fetched at most once.
+    (not the day the ECB happened to publish it) and fetched at most once. A new
+    row is left unmarked so it can never be taken for today's rate; an existing
+    one is only read, so it keeps its mark.
     """
     cached = await _cached_for_date(db, from_currency, to_currency, on)
     if cached is not None:
@@ -95,17 +131,8 @@ async def _rate_on(
     if fetched is None:
         return None
     rate, _published = fetched
-    db.add(
-        ExchangeRate(
-            from_currency=from_currency,
-            to_currency=to_currency,
-            rate=rate,
-            as_of_date=on,
-            fetched_at=datetime.now(UTC),
-        )
-    )
-    await db.flush()
-    return rate
+    row = await _ensure_cached(db, from_currency, to_currency, on, rate)
+    return Decimal(str(row.rate))
 
 
 async def get_rate(
@@ -116,7 +143,9 @@ async def get_rate(
     A past ``on`` gets that day's rate rather than today's, so a receipt from
     last month is not converted at whatever the market did since. If that day's
     rate cannot be had, today's stands in — the expense is flagged for review
-    either way. Returns None if nothing is available.
+    either way. Today's rate only ever comes from a "latest" lookup, so during an
+    outage a stale one is reused but a historical one is not. Returns None if
+    nothing is available.
     """
     from_currency, to_currency = from_currency.upper(), to_currency.upper()
     if from_currency == to_currency:
@@ -148,19 +177,9 @@ async def get_rate(
         return Decimal(str(latest.rate)) if latest is not None else None
 
     rate, as_of = fetched
-    existing = await _cached_for_date(db, from_currency, to_currency, as_of)
-    if existing is None:
-        db.add(
-            ExchangeRate(
-                from_currency=from_currency,
-                to_currency=to_currency,
-                rate=rate,
-                as_of_date=as_of,
-                fetched_at=now,
-            )
-        )
-    else:
-        existing.rate = rate
-        existing.fetched_at = now
+    row = await _ensure_cached(db, from_currency, to_currency, as_of, rate)
+    row.rate = rate
+    row.fetched_at = now
+    row.is_latest = True
     await db.flush()
     return rate
