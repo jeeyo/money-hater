@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { useAddExpense, useUpdateExpense } from '../hooks/useData';
+import { useAddExpense, useRateQuote, useUpdateExpense } from '../hooks/useData';
 import type { ExpenseInput } from '../hooks/useData';
 import {
   COMMON_CURRENCIES,
@@ -8,7 +8,7 @@ import {
   toMajor,
   toWallClockInput,
 } from '../lib/format';
-import { fxRateToSend } from '../lib/expenseRate';
+import { fxRateToSend, quoteDay, savedRate } from '../lib/expenseRate';
 import type { Expense, ImageRecord } from '../types';
 import { CurrencyRateField } from './CurrencyRateField';
 import { PlaceAutocomplete } from './PlaceAutocomplete';
@@ -65,13 +65,24 @@ export function ExpenseSheet({
     if (image?.taken_at) return toWallClockInput(image.taken_at);
     return localDateTimeValue(new Date());
   });
-  const [rate, setRate] = useState<number | null>(expense?.fx_rate ?? null);
-  // The currency a typed rate belongs to. Switching currency clears it, so
-  // a rate meant for another currency can never be sent for this one.
+  const [typedRate, setTypedRate] = useState<number | null>(null);
+  // The currency a typed rate belongs to, or null while the reference rate is
+  // showing. Switching currency clears it, so a rate meant for another
+  // currency can never be sent for this one.
   const [editedForCurrency, setEditedForCurrency] = useState<string | null>(null);
 
   const numericAmount = Number(amount) || 0;
-  const currencyChanged = editing && currency !== expense.currency;
+
+  // With no typed rate, show the one saving would use: the rate already on the
+  // expense while the server would keep it, otherwise the quote for the day
+  // spent, and the old rate again if that day has no quote.
+  const saved = savedRate(expense, { currency, spentAt });
+  const rateDay = quoteDay(spentAt);
+  const quote = useRateQuote(currency, baseCurrency, { on: rateDay, enabled: !saved.kept });
+  const quotedRate = saved.kept ? null : (quote.data?.rate ?? null);
+  const awaitingQuote = !saved.kept && quotedRate == null && quote.isFetching;
+  const rateEdited = editedForCurrency === currency;
+  const rate = rateEdited ? typedRate : (quotedRate ?? saved.rate);
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -148,7 +159,7 @@ export function ExpenseSheet({
               value={currency}
               onChange={(e) => {
                 setCurrency(e.target.value);
-                setRate(null);
+                setTypedRate(null);
                 setEditedForCurrency(null);
               }}
               className={inputClass}
@@ -162,22 +173,23 @@ export function ExpenseSheet({
           </label>
         </div>
 
-        {/* Keyed by currency so switching currency remounts the field and
-            drops its own "user edited" flag with the old currency's rate. */}
         <CurrencyRateField
-          key={currency}
           amount={numericAmount}
           currency={currency}
           baseCurrency={baseCurrency}
           rate={rate}
-          // Keep the rate already on this expense when editing it as-is;
-          // only auto-adopt today's rate for a new expense or a changed
-          // currency. An adopted rate is display only — fxRateToSend
-          // decides whether anything is sent on save.
-          autoAdopt={!editing || currencyChanged}
-          onRateChange={(value, edited) => {
-            setRate(value);
-            if (edited) setEditedForCurrency(currency);
+          edited={rateEdited}
+          reference={saved.rate != null && quotedRate == null && !awaitingQuote ? 'saved' : 'quote'}
+          day={rateDay}
+          loading={awaitingQuote}
+          onRateChange={(value) => {
+            setTypedRate(value);
+            setEditedForCurrency(currency);
+          }}
+          onUseReference={() => {
+            setTypedRate(null);
+            setEditedForCurrency(null);
+            if (!saved.kept) void quote.refetch();
           }}
         />
 
