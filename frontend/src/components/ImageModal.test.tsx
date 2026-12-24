@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+import { cleanup, render, screen } from '@testing-library/react';
 import { isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -72,6 +74,8 @@ describe('ImageModal delete', () => {
   });
 
   afterEach(() => {
+    cleanup();
+    Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
     remove.isError = false;
     remove.error = null;
     remove.mutate.mockReset();
@@ -89,6 +93,34 @@ describe('ImageModal delete', () => {
   it('shows no error before a delete has failed', () => {
     const html = renderToStaticMarkup(<ImageModal image={image} onClose={() => {}} />);
     expect(html).not.toContain('role="alert"');
+  });
+
+  it('brings each refusal into view, but not on every render', () => {
+    const scrolled: Element[] = [];
+    // jsdom has no layout, so it leaves this method out.
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this);
+    };
+    const modal = () => <ImageModal image={image} onClose={() => {}} />;
+    const { rerender } = render(modal());
+    expect(scrolled).toHaveLength(0);
+
+    remove.isError = true;
+    remove.error = new Error(REASON);
+    rerender(modal());
+    expect(scrolled).toEqual([screen.getByRole('alert')]);
+
+    // Someone who scrolls back up to the photo is left where they are.
+    rerender(modal());
+    expect(scrolled).toHaveLength(1);
+
+    // Trying again clears the error while the request is in flight.
+    remove.isError = false;
+    rerender(modal());
+    remove.isError = true;
+    rerender(modal());
+    expect(scrolled).toHaveLength(2);
+    expect(scrolled[1]).toBe(screen.getByRole('alert'));
   });
 
   it('closes only once the delete succeeds', () => {
